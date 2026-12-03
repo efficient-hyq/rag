@@ -30,6 +30,11 @@ dist/
 # RAG 本地索引产物
 storage/
 
+# 本地检索回归题和生成脚本，不提交
+eval/questions.jsonl
+eval/corpus_snapshot.json
+scripts/build_eval_questions.py
+
 
 scripts/wiki_state.json
 scripts/wiki_export.py

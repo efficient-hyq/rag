@@ -455,7 +455,7 @@ $env:RAG_DEPENDENCY_VECTOR_ENABLED = "true"
 | 来源映射清单 | `storage/cleaned_markdown/source_manifest.json` |
 | 带图片说明的 Markdown | `storage/enriched_markdown/` |
 | 切分导出 | `storage/prepared_chunks/chunks.jsonl` |
-| 评测题 | `storage/eval/questions.jsonl` |
+| 评测题 | `eval/questions.jsonl`，本地生成，不提交到 Git |
 | 固定建库工作区 | `storage/index_workspace/` |
 | 根发布清单 | `storage/manifest.json` |
 | 最终在线索引 | `storage/<final_index_dir>/` |

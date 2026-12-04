@@ -13,7 +13,6 @@ from rag.retrieval.ranking import (
     DualStageReranker,
     QueryRewriter,
     RuleBasedReranker,
-    apply_archive_affinity,
 )
 from rag.retrieval.dependency_recall import (
     DependencyGraphIndex,
@@ -376,7 +375,7 @@ class HybridRetriever:
                 dropped_retired=dropped,
                 candidates=snapshot_candidates(candidates),
             )
-        coarse_ranked = apply_archive_affinity(query, self.rule_reranker.rerank(candidates))
+        coarse_ranked = self.rule_reranker.rerank(candidates)
         if trace is not None:
             append_stage(trace, "规则粗排", candidates=snapshot_candidates(coarse_ranked))
         decision = self.dependency_router.decide(query) if self.dependency_enabled else None
@@ -551,7 +550,7 @@ class HybridRetriever:
                 dropped_retired=dropped,
                 candidates=snapshot_candidates(candidates),
             )
-        ranked = apply_archive_affinity(query, self.rule_reranker.rerank(candidates))
+        ranked = self.rule_reranker.rerank(candidates)
         if trace is not None:
             append_stage(trace, "规则粗排", candidates=snapshot_candidates(ranked))
         selected = ranked[:limit]

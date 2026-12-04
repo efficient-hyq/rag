@@ -1,7 +1,7 @@
 """已切分 chunk 的路径、上下文文本和内容指纹。
 
-切分阶段只保留预处理后的文档相对路径。后续标注、上下文嵌入、
-关键词索引和重排都从这份路径取出归档目录，避免不同业务线只因正文用词相近而被召回。
+切分阶段只保留预处理后的文档相对路径。后续标注、上下文嵌入和
+关键词索引从这份路径取出归档目录，写进检索文本。
 """
 
 from __future__ import annotations
@@ -18,26 +18,6 @@ from rag.shared.checkpoints import stable_chunk_id, text_hash
 
 # 改变上下文文本的拼法时递增。内容指纹包含该版本，旧 chunk 会重新标注和嵌入。
 CONTEXT_VERSION = "archive_v1"
-
-# 这些词在多个业务目录里都会出现，不能用来判断问题属于哪一条归档路径。
-GENERIC_ARCHIVE_TOKENS = frozenset(
-    {
-        "支付",
-        "订阅",
-        "服务",
-        "文档",
-        "说明",
-        "指引",
-        "配置",
-        "接口",
-        "产品",
-        "接入",
-        "流程",
-        "介绍",
-        "概述",
-        "业务",
-    }
-)
 
 # 目录名常用英文，提问常用中文。只在目录本身命中某一组时补上另一写法。
 ARCHIVE_ALIAS_GROUPS = (
@@ -99,24 +79,6 @@ def archive_alias_text(archive_path: str) -> str:
                 continue
             extras.append(alias)
     return "、".join(extras)
-
-
-def archive_match_terms(archive_path: str) -> set[str]:
-    """目录中能区分业务线的词，已展开常见中英文别名。"""
-    leaf = archive_leaf(archive_path)
-    if not leaf:
-        return set()
-    terms = _expand_aliases(set(tokenize_technical_text(leaf)), leaf)
-    return {term for term in terms if term not in GENERIC_ARCHIVE_TOKENS and len(term) >= 2}
-
-
-def query_terms_for_archive(query: str) -> set[str]:
-    """从问题里取出可以和归档目录对照的词。"""
-    text = str(query or "").strip()
-    if not text:
-        return set()
-    terms = _expand_aliases(set(tokenize_technical_text(text)), text)
-    return {term for term in terms if term not in GENERIC_ARCHIVE_TOKENS and len(term) >= 2}
 
 
 def build_context_text(text: str, metadata: dict[str, Any] | None) -> str:
@@ -262,12 +224,3 @@ def _group_matches(group: frozenset[str], tokens: set[str], raw: str) -> bool:
     if tokens & group:
         return True
     return any(alias in raw for alias in group)
-
-
-def _expand_aliases(tokens: set[str], raw: str) -> set[str]:
-    expanded = {token for token in tokens if token}
-    raw_cf = raw.casefold()
-    for group in ARCHIVE_ALIAS_GROUPS:
-        if _group_matches(group, expanded, raw_cf):
-            expanded.update(group)
-    return expanded

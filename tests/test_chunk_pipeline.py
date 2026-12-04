@@ -20,7 +20,6 @@ from rag.indexing.dependency_graph import DependencyAggregationResult, group_nod
 from rag.indexing.index_builder import build_offline_index
 from rag.indexing.rebuild_decision import CHUNK_STATE_SCHEMA, compute_chunk_rebuild_decision
 from rag.indexing.storage_indexer import IndexResult
-from rag.retrieval.ranking import apply_archive_affinity
 from rag.shared.checkpoints import node_key
 
 
@@ -74,37 +73,6 @@ class ChunkContextTests(unittest.TestCase):
     def test_normalize_rejects_original_absolute_path(self) -> None:
         with self.assertRaises(ValueError):
             normalize_chunk_record({"markdown_relative_path": r"D:\raw\说明.md", "text": "正文"})
-
-    def test_google_query_demotes_payment_gateway(self) -> None:
-        gateway = SimpleNamespace(
-            node_id="gateway",
-            metadata={"archive_path": "支付订阅服务/支付网关"},
-            final_score=0.2,
-        )
-        google = SimpleNamespace(
-            node_id="google",
-            metadata={"archive_path": "支付订阅服务/Google订阅"},
-            final_score=0.05,
-        )
-        ordered = apply_archive_affinity("谷歌订阅怎么取消", [gateway, google])
-        self.assertEqual(ordered[0].node_id, "google")
-        self.assertGreater(google.final_score, gateway.final_score)
-
-    def test_generic_query_does_not_change_scores(self) -> None:
-        gateway = SimpleNamespace(
-            node_id="gateway",
-            metadata={"archive_path": "支付订阅服务/支付网关"},
-            final_score=0.2,
-        )
-        google = SimpleNamespace(
-            node_id="google",
-            metadata={"archive_path": "支付订阅服务/Google订阅"},
-            final_score=0.05,
-        )
-        ordered = apply_archive_affinity("怎么退款", [gateway, google])
-        self.assertEqual([item.node_id for item in ordered], ["gateway", "google"])
-        self.assertEqual(gateway.final_score, 0.2)
-        self.assertEqual(google.final_score, 0.05)
 
 
 class ChunkRebuildDecisionTests(unittest.TestCase):

@@ -5,10 +5,18 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+from datetime import datetime
 from pathlib import Path
 
 from rag.eval.dataset import SCHEMA_VERSION, load_chunks, load_questions, rebind_questions, validate_questions
 from rag.eval.metrics import EvalPrediction, format_report, score_predictions
+from rag.eval.run_record import (
+    build_run_document,
+    default_run_path,
+    load_corpus_snapshot,
+    read_index_manifest,
+    retrieval_settings,
+)
 from rag.shared.logging_utils import configure_console_logging, log_phase
 
 
@@ -20,7 +28,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--rebind", action="store_true", help="原文还在但 node_id 已变时，按证据重新绑定并写回题目")
     parser.add_argument("--run", choices=("snippet", "retrieve"), help="snippet 只做混合召回和规则粗排；retrieve 走线上完整召回")
     parser.add_argument("--top-k", type=int, default=10, help="snippet 模式返回的候选数，至少要覆盖 Hit@10")
-    parser.add_argument("--output", default="", help="把指标 JSON 写到这个文件")
+    parser.add_argument(
+        "--output",
+        default="",
+        help="指标与检索明细 JSON。省略时写入 eval/runs/<时间戳>-<模式>.json",
+    )
     return parser.parse_args(argv)
 
 
@@ -55,33 +67,60 @@ def main(argv: list[str] | None = None) -> int:
         print(f"回归题校验通过: {len(questions)} 题，证据均能在现行 chunk 中原样找到。")
     if not args.run:
         return 0
-    predictions = _run(questions, args.run, max(args.top_k, 1))
+    root = Path(__file__).resolve().parents[2]
+    now = datetime.now().replace(microsecond=0)
+    predictions, traces, index = _run(questions, args.run, max(args.top_k, 1))
     report = score_predictions(questions, predictions)
     print(format_report(report))
-    if args.output:
-        Path(args.output).write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    output_path = Path(args.output) if args.output else default_run_path(root, args.run, now)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    document = build_run_document(
+        created_at=now.isoformat(timespec="seconds"),
+        mode=args.run,
+        top_k=max(args.top_k, 1) if args.run == "snippet" else None,
+        questions_path=questions_path,
+        questions=questions,
+        predictions=predictions,
+        traces=traces,
+        report=report,
+        chunks_path=chunks_path if chunks is not None else None,
+        chunk_count=len(chunks) if chunks is not None else None,
+        corpus_snapshot=load_corpus_snapshot(questions_path),
+        index=index,
+    )
+    output_path.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"评测明细已写入 {_display_path(output_path, root)}")
     return 0
 
 
-def _run(questions: list[dict], mode: str, top_k: int) -> list[EvalPrediction]:
+def _run(questions: list[dict], mode: str, top_k: int) -> tuple[list[EvalPrediction], list[list[dict]], dict]:
     import logging
 
     from rag.retrieval.query_service import build_query_service
 
     logger = logging.getLogger("rag.eval")
     service = build_query_service()
+    retriever = service.retriever
+    index = {
+        "final_index_dir": str(retriever.storage_dir),
+        "manifest": read_index_manifest(retriever.storage_dir),
+        "retrieval": retrieval_settings(retriever),
+    }
     predictions: list[EvalPrediction] = []
+    traces: list[list[dict]] = []
     with log_phase(logger, "检索评测", mode=mode, questions=len(questions)):
-        for index, question in enumerate(questions, start=1):
+        for index_number, question in enumerate(questions, start=1):
             text = str(question["question"])
-            logger.info("评测进度 | %s/%s | id=%s", index, len(questions), question["id"])
+            logger.info("评测进度 | %s/%s | id=%s", index_number, len(questions), question["id"])
+            trace: list[dict] = []
             if mode == "snippet":
-                candidates = service.retriever.search_snippets(text, top_k=top_k)
+                candidates = retriever.search_snippets(text, top_k=top_k, trace=trace)
                 context = candidates
             else:
-                result = service.retriever.retrieve(text)
+                result = retriever.retrieve(text, trace=trace)
                 candidates = result.candidates
                 context = result.top_candidates
+            traces.append(trace)
             predictions.append(
                 EvalPrediction(
                     question_id=str(question["id"]),
@@ -91,7 +130,14 @@ def _run(questions: list[dict], mode: str, top_k: int) -> list[EvalPrediction]:
                     candidate_texts=[item.text for item in candidates],
                 )
             )
-    return predictions
+    return predictions, traces, index
+
+
+def _display_path(path: Path, root: Path) -> Path:
+    try:
+        return path.resolve().relative_to(root)
+    except ValueError:
+        return path
 
 
 def _write_questions(path: Path, questions: list[dict]) -> None:

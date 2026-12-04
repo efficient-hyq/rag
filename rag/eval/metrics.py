@@ -155,6 +155,51 @@ def format_report(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def explain_prediction(question: dict[str, Any], prediction: EvalPrediction | None) -> dict[str, Any]:
+    """单题判定。字段和汇总指标使用同一套命中规则。"""
+    answerable = bool(question.get("answerable"))
+    detail: dict[str, Any] = {
+        "answerable": answerable,
+        "coverage_rank": None,
+        "hit_at_1": None,
+        "hit_at_5": None,
+        "hit_at_10": None,
+        "reciprocal_rank": None,
+        "context_complete": None,
+        "doc_hit_at_5": None,
+        "distractor_at_top": None,
+        "retired_leak": False,
+        "groups": _group_rows(question, []),
+    }
+    if prediction is None:
+        detail["missing_prediction"] = True
+        return detail
+    detail["retired_leak"] = _retired_leak(prediction)
+    if _has_distractor(question):
+        detail["distractor_at_top"] = _distractor_at_top(question, prediction)
+    if prediction.answer:
+        points = [str(point) for point in question.get("expected_points") or [] if str(point)]
+        if points:
+            detail["answer_points"] = [
+                {"point": point, "hit": _point_hit(point, prediction.answer)} for point in points
+            ]
+        if not answerable:
+            detail["refused"] = any(phrase in prediction.answer for phrase in REFUSAL_PHRASES)
+    if not answerable:
+        return detail
+    groups = _required_groups(question)
+    rank = _coverage_rank(prediction.candidate_ids, groups)
+    detail["groups"] = _group_rows(question, _group_first_ranks(prediction.candidate_ids, groups))
+    detail["coverage_rank"] = rank
+    detail["hit_at_1"] = rank is not None and rank <= 1
+    detail["hit_at_5"] = rank is not None and rank <= 5
+    detail["hit_at_10"] = rank is not None and rank <= 10
+    detail["reciprocal_rank"] = (1.0 / rank) if rank is not None else 0.0
+    detail["context_complete"] = _context_complete(question, prediction)
+    detail["doc_hit_at_5"] = _doc_hit(question, prediction)
+    return detail
+
+
 def _is_multi_span(question: dict[str, Any]) -> bool:
     if question.get("span") in {"multi_chunk", "multi_doc"}:
         return True
@@ -189,6 +234,52 @@ def _coverage_rank(candidate_ids: list[str], groups: list[set[str]]) -> int | No
         if all(found):
             return index
     return None
+
+
+def _group_first_ranks(candidate_ids: list[str], groups: list[set[str]]) -> list[int | None]:
+    """每一组证据第一次出现的名次。没出现则为空。"""
+    found: list[int | None] = [None] * len(groups)
+    if not groups:
+        return found
+    for index, node_id in enumerate(candidate_ids, start=1):
+        for group_index, group in enumerate(groups):
+            if found[group_index] is None and node_id in group:
+                found[group_index] = index
+        if all(item is not None for item in found):
+            break
+    return found
+
+
+def _group_rows(question: dict[str, Any], ranks: list[int | None]) -> list[dict[str, Any]]:
+    raw_groups = [group for group in question.get("evidence_groups") or [] if isinstance(group, dict)]
+    rows: list[dict[str, Any]] = []
+    for index, group in enumerate(raw_groups, start=1):
+        rows.append(
+            {
+                "index": index,
+                "rank": ranks[index - 1] if index - 1 < len(ranks) else None,
+                "node_id": str(group.get("node_id") or ""),
+                "node_ids": [str(node_id) for node_id in group.get("node_ids") or [] if str(node_id)],
+                "markdown_relative_path": str(group.get("markdown_relative_path") or ""),
+                "heading_path": str(group.get("heading_path") or ""),
+                "evidence": str(group.get("evidence") or ""),
+            }
+        )
+    if rows:
+        return rows
+    for index, node_ids in enumerate(_required_groups(question), start=1):
+        rows.append(
+            {
+                "index": index,
+                "rank": ranks[index - 1] if index - 1 < len(ranks) else None,
+                "node_id": "",
+                "node_ids": sorted(node_ids),
+                "markdown_relative_path": str(question.get("markdown_relative_path") or ""),
+                "heading_path": "",
+                "evidence": str(question.get("evidence") or ""),
+            }
+        )
+    return rows
 
 
 def _doc_hit(question: dict[str, Any], prediction: EvalPrediction) -> bool:

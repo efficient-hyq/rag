@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from rag.eval.metrics import EvalPrediction, score_predictions
+from rag.eval.metrics import EvalPrediction, explain_prediction, score_predictions
 
 
 def _question(**overrides: object) -> dict:
@@ -69,6 +69,12 @@ class EvalMetricTests(unittest.TestCase):
         self.assertAlmostEqual(complete["mrr"], 0.5)
         self.assertEqual(complete["multi_span_hit_at_5"], 1.0)
         self.assertEqual(complete["context_complete_rate"], 1.0)
+        detail = explain_prediction(question, both)
+        self.assertEqual(detail["coverage_rank"], 2)
+        self.assertEqual([group["rank"] for group in detail["groups"]], [1, 2])
+        self.assertEqual(detail["hit_at_1"], False)
+        self.assertEqual(detail["hit_at_5"], True)
+        self.assertAlmostEqual(detail["reciprocal_rank"], 0.5)
 
     def test_dependency_requires_support_node_in_context(self) -> None:
         question = _question(

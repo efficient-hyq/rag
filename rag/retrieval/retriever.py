@@ -24,6 +24,7 @@ from rag.retrieval.dependency_recall import (
 )
 from rag.indexing.publication import resolve_final_index
 from rag.retrieval.retired import exclude_retired_candidates, usable_text
+from rag.retrieval.stage_trace import append_stage, snapshot_candidates, snapshot_hits
 from rag.retrieval.tokenization import tokenize_for_bm25, tokenize_technical_text
 
 # 答案模型单次看到的 chunk 上限。常规 TopN 和强制依赖都算在内。
@@ -316,8 +317,11 @@ class HybridRetriever:
             except Exception:
                 logging.getLogger("rag.retriever").warning("dependency_vec 不存在，依赖向量兜底关闭")
 
-    def retrieve(self, query: str) -> RetrievalResult:
-        """执行在线查询主流程：原始召回 -> 改写补召回 -> 粗排 -> 相邻扩展 -> 最终重排。"""
+    def retrieve(self, query: str, *, trace: list[dict[str, Any]] | None = None) -> RetrievalResult:
+        """执行在线查询主流程：原始召回 -> 改写补召回 -> 粗排 -> 相邻扩展 -> 最终重排。
+
+        trace 只承接评测快照。不传入时，召回和排序与原来一致。
+        """
         logger = logging.getLogger("rag.retriever")
         if not query or not query.strip():
             raise ValueError("query 不能为空")
@@ -326,9 +330,12 @@ class HybridRetriever:
         query_embedding = self.embedder.get_text_embedding(query)
         hits = self._retrieve_for_query(query, query_embedding, is_rewritten=False)
         logger.info("原始召回完成 | 命中数=%s", len(hits))
+        if trace is not None:
+            append_stage(trace, "原始召回", hit_count=len(hits), hits=snapshot_hits(hits))
 
         rewritten_queries = self.query_rewriter.rewrite(query) if self.query_rewriter is not None else []
         logger.info("改写结果 | 数量=%s", len(rewritten_queries))
+        rewrite_batches: list[dict[str, Any]] | None = [] if trace is not None else None
         for rewritten_query in rewritten_queries:
             rewritten_embedding = self.embedder.get_text_embedding(rewritten_query)
             rewritten_hits = self._retrieve_for_query(
@@ -341,12 +348,37 @@ class HybridRetriever:
             )
             hits.extend(rewritten_hits)
             logger.info("改写召回完成 | query=%s | 命中数=%s", rewritten_query, len(rewritten_hits))
+            if rewrite_batches is not None:
+                rewrite_batches.append(
+                    {
+                        "query": rewritten_query,
+                        "hit_count": len(rewritten_hits),
+                        "hits": snapshot_hits(rewritten_hits),
+                    }
+                )
+        if trace is not None:
+            append_stage(
+                trace,
+                "改写召回",
+                rewritten_queries=list(rewritten_queries),
+                queries=rewrite_batches or [],
+            )
 
         candidates, dropped = exclude_retired_candidates(
             aggregate_route_hits(hits, self.metadata_index.metadata_by_id)
         )
         logger.info("候选聚合完成 | 候选数=%s | 排除废弃或过时=%s", len(candidates), dropped)
+        if trace is not None:
+            append_stage(
+                trace,
+                "聚合并过滤废弃",
+                candidate_count=len(candidates),
+                dropped_retired=dropped,
+                candidates=snapshot_candidates(candidates),
+            )
         coarse_ranked = apply_archive_affinity(query, self.rule_reranker.rerank(candidates))
+        if trace is not None:
+            append_stage(trace, "规则粗排", candidates=snapshot_candidates(coarse_ranked))
         decision = self.dependency_router.decide(query) if self.dependency_enabled else None
         dependency_expansion = None
         if decision and decision.need_dependency_recall:
@@ -383,9 +415,38 @@ class HybridRetriever:
                     dependency_ids,
                     len(dependency_ids),
                 )
+            if trace is not None:
+                append_stage(
+                    trace,
+                    "依赖扩展",
+                    enabled=True,
+                    need_dependency_recall=True,
+                    intent_type=decision.intent_type,
+                    confidence=float(decision.confidence),
+                    reason=decision.reason,
+                    seed_count=len(seeds),
+                    seeds=snapshot_candidates(dependency_expansion.seeds),
+                    added_count=dependency_expansion.added_count,
+                    missing_count=dependency_expansion.missing_count,
+                    truncated_count=dependency_expansion.truncated_count,
+                    dependency_by_source={
+                        node_id: list(dependency_ids)
+                        for node_id, dependency_ids in dependency_expansion.dependency_by_source.items()
+                    },
+                    candidates=snapshot_candidates(candidates),
+                )
         else:
             candidates = coarse_ranked
             logger.info("依赖扩展关闭 | reason=%s", decision.reason if decision else "配置关闭")
+            if trace is not None:
+                append_stage(
+                    trace,
+                    "依赖扩展",
+                    enabled=bool(self.dependency_enabled),
+                    need_dependency_recall=False,
+                    reason=decision.reason if decision else "配置关闭",
+                    candidates=snapshot_candidates(candidates),
+                )
         if self.neighbor_enabled:
             candidates = expand_neighbor_candidates(
                 query,
@@ -395,6 +456,18 @@ class HybridRetriever:
                 center_top_k=self.center_top_k,
             )
             logger.info("邻居扩展完成 | 候选数=%s", len(candidates))
+            if trace is not None:
+                added = [candidate for candidate in candidates if candidate.is_neighbor]
+                append_stage(
+                    trace,
+                    "邻居扩展",
+                    enabled=True,
+                    added_count=len(added),
+                    added=snapshot_candidates(added),
+                    candidates=snapshot_candidates(candidates),
+                )
+        elif trace is not None:
+            append_stage(trace, "邻居扩展", enabled=False, candidates=snapshot_candidates(candidates))
 
         final_ranked = self.reranker.rerank(query, candidates)
         if dependency_expansion is not None:
@@ -423,6 +496,21 @@ class HybridRetriever:
             forced_dependency_count,
             len(top_candidates),
         )
+        if trace is not None:
+            append_stage(
+                trace,
+                "精排",
+                llm_scored_count=sum(1 for candidate in final_ranked if candidate.llm_score is not None),
+                candidates=snapshot_candidates(final_ranked),
+            )
+            append_stage(
+                trace,
+                "答案上下文",
+                regular_top_n=regular_top_n,
+                forced_dependency_count=forced_dependency_count,
+                context_limit=ANSWER_CONTEXT_LIMIT,
+                candidates=snapshot_candidates(top_candidates),
+            )
         return RetrievalResult(
             query=query,
             rewritten_queries=rewritten_queries,
@@ -430,10 +518,17 @@ class HybridRetriever:
             top_candidates=top_candidates,
         )
 
-    def search_snippets(self, query: str, top_k: int = 5) -> list[RetrievalCandidate]:
+    def search_snippets(
+        self,
+        query: str,
+        top_k: int = 5,
+        *,
+        trace: list[dict[str, Any]] | None = None,
+    ) -> list[RetrievalCandidate]:
         """单次混合召回后做规则粗排，供 Agent 搜索工具使用。
 
         只返回粗排后的前 top_k 条。查询改写、依赖扩展、邻居扩展和 LLM 精排留给 Agent 的后续工具。
+        trace 只承接评测快照，不改变返回结果。
         """
         logger = logging.getLogger("rag.retriever")
         if not query or not query.strip():
@@ -442,13 +537,27 @@ class HybridRetriever:
         logger.info("片段检索开始 | query=%s | top_k=%s", query, limit)
         query_embedding = self.embedder.get_text_embedding(query)
         hits = self._retrieve_for_query(query, query_embedding, is_rewritten=False)
+        if trace is not None:
+            append_stage(trace, "原始召回", hit_count=len(hits), hits=snapshot_hits(hits))
         candidates, dropped = exclude_retired_candidates(
             aggregate_route_hits(hits, self.metadata_index.metadata_by_id)
         )
         logger.info("片段候选聚合完成 | 候选数=%s | 排除废弃或过时=%s", len(candidates), dropped)
+        if trace is not None:
+            append_stage(
+                trace,
+                "聚合并过滤废弃",
+                candidate_count=len(candidates),
+                dropped_retired=dropped,
+                candidates=snapshot_candidates(candidates),
+            )
         ranked = apply_archive_affinity(query, self.rule_reranker.rerank(candidates))
+        if trace is not None:
+            append_stage(trace, "规则粗排", candidates=snapshot_candidates(ranked))
         selected = ranked[:limit]
         logger.info("片段检索完成 | 命中数=%s | 候选数=%s | 返回数=%s",len(hits),len(ranked),len(selected))
+        if trace is not None:
+            append_stage(trace, "返回片段", top_k=limit, candidates=snapshot_candidates(selected))
         return selected
 
     def _retrieve_for_query(

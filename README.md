@@ -292,7 +292,7 @@ rag/
 
 ## 9. 测试与验证
 
-当前项目测试仍以轻量验证为主。检索改动是否真的有效，用本地的 `eval/questions.jsonl` 比较，不要只看单次问答的感觉。题目原文、生成脚本 `scripts/build_eval_questions.py`、生成结果和 `eval/corpus_snapshot.json` 都不提交到 Git。仓库里保留的是评测运行和打分代码。
+当前项目测试仍以轻量验证为主。检索改动是否真的有效，用本地的 `eval/questions.jsonl` 比较，不要只看单次问答的感觉。题目原文、生成脚本 `scripts/build_eval_questions.py`、生成结果、`eval/corpus_snapshot.json` 和 `eval/runs/` 都不提交到 Git。仓库里保留的是评测运行和打分代码。
 
 回归题的证据原文取自 `storage/cleaned_markdown`。题目分三档：简单题只有一组证据；跨 chunk 题的多组证据在同一份文档的不同 chunk；跨文档题的证据分布在至少两份文档。同一组证据若因重叠切分出现在多个 chunk，命中任意一个即可。跨 chunk 和跨文档题必须每一组都出现在前 K 名才算 Hit，只命中其中一段不算对。另有语料回答不了的题，以及答案只存在于已废弃 SDK 文档的题，用来看拒答和废弃文档泄漏。
 
@@ -303,6 +303,8 @@ rag/
 ```
 
 第一条只校验题目和当前 `storage/prepared_chunks/chunks.jsonl` 是否还对得上，不访问模型。`snippet` 计算混合召回加规则粗排的全证据 Hit@1、Hit@5、Hit@10 和 MRR。`retrieve` 走线上完整召回，额外给出上下文完整率、跨片段题 Hit@5、依赖题完整率和歧义题 Top1 干扰率，会调用嵌入、查询改写和精排。切分后原文还在时，用 `--rebind` 按每组证据更新 `node_id`。证据原文变了，就改本地的 `scripts/build_eval_questions.py` 后重新生成。
+
+带 `--run` 时，控制台仍打印汇总。同一次运行会把汇总指标、逐题命中名次，以及各阶段的候选和分数写到 `eval/runs/<时间戳>-<模式>.json`。文件里同时记下题目 `schema_version`、题目文件摘要、chunk 摘要、语料快照和当前索引清单。阶段快照只读，不改变召回和排序。正文按 `node_id` 只存一份。需要指定路径时用 `--output`。`eval/runs/` 不提交。
 
 常用验证命令：
 

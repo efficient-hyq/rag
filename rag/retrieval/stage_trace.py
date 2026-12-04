@@ -18,7 +18,7 @@ def append_stage(trace: list[dict[str, Any]] | None, stage: str, **fields: Any) 
 
 
 def snapshot_hits(hits: list[Any]) -> list[dict[str, Any]]:
-    """抄写路由命中的名次和原始分。"""
+    """抄写路由命中的名次和原始分，不带查询原文。"""
     rows: list[dict[str, Any]] = []
     for hit in hits:
         rows.append(
@@ -27,7 +27,6 @@ def snapshot_hits(hits: list[Any]) -> list[dict[str, Any]]:
                 "route": str(hit.route),
                 "rank": int(hit.rank),
                 "raw_score": float(hit.raw_score),
-                "query_text": str(hit.query_text),
                 "is_rewritten": bool(hit.is_rewritten),
             }
         )
@@ -35,11 +34,10 @@ def snapshot_hits(hits: list[Any]) -> list[dict[str, Any]]:
 
 
 def snapshot_candidates(candidates: list[Any]) -> list[dict[str, Any]]:
-    """按当前列表顺序抄写候选、分数和路由命中。"""
+    """按当前列表顺序抄写候选和分数，不带正文。"""
     rows: list[dict[str, Any]] = []
     for index, candidate in enumerate(candidates, start=1):
         metadata = candidate.metadata or {}
-        seed_score = getattr(candidate, "dependency_seed_score", None)
         rows.append(
             {
                 "rank": index,
@@ -47,16 +45,10 @@ def snapshot_candidates(candidates: list[Any]) -> list[dict[str, Any]]:
                 "fused_score": float(candidate.fused_score),
                 "llm_score": None if candidate.llm_score is None else float(candidate.llm_score),
                 "final_score": float(candidate.final_score),
-                "dependency_seed_score": None if seed_score is None else float(seed_score),
                 "is_neighbor": bool(candidate.is_neighbor),
-                "center_node_id": candidate.center_node_id,
                 "is_dependency_evidence": bool(candidate.is_dependency_evidence),
-                "dependency_sources": [dict(item) for item in candidate.dependency_sources],
                 "markdown_relative_path": str(metadata.get("markdown_relative_path") or ""),
                 "heading_path": str(metadata.get("heading_path") or ""),
-                "archive_path": str(metadata.get("archive_path") or ""),
-                "file_name": str(metadata.get("file_name") or ""),
-                "text": str(candidate.text or ""),
                 "hits": snapshot_hits(candidate.hits),
             }
         )

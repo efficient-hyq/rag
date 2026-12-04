@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from rag.eval.metrics import EvalPrediction, score_predictions
-from rag.eval.run_record import build_run_document, default_run_path
+from rag.eval.run_record import build_run_document, default_run_path, slim_stages
 
 
 class EvalRunRecordTests(unittest.TestCase):
@@ -99,6 +99,7 @@ class EvalRunRecordTests(unittest.TestCase):
             )
 
             saved = document["questions"][0]
+            gold = saved["stages"][0]["candidates"][1]
             self.assertEqual(document["run"]["questions_schema_version"], "eval_question_v2")
             self.assertEqual(len(document["run"]["questions_sha256"]), 64)
             self.assertEqual(document["run"]["question_ids"], ["q1"])
@@ -106,11 +107,25 @@ class EvalRunRecordTests(unittest.TestCase):
             self.assertEqual(document["report"]["primary_hit_at_5"], 1.0)
             self.assertEqual(document["coverage_rank_histogram"], {"2": 1})
             self.assertEqual(saved["judgment"]["coverage_rank"], 2)
-            self.assertEqual(saved["stages"][0]["candidates"][1]["gold_groups"], [1])
-            self.assertNotIn("text", saved["stages"][0]["candidates"][1])
-            self.assertEqual(saved["nodes"]["gold"]["text"], "回调地址全文")
-            self.assertEqual(saved["nodes"]["gold"]["gold_groups"], [1])
-            self.assertEqual(saved["stages"][0]["candidates"][1]["hits"][0]["gold_groups"], [1])
+            self.assertNotIn("evidence", saved["judgment"]["groups"][0])
+            self.assertNotIn("nodes", saved)
+            self.assertNotIn("text", gold)
+            self.assertEqual(gold["gold"], [1])
+            self.assertEqual(gold["score"], 0.1)
+            self.assertEqual(gold["routes"], "bm25:1")
+
+    def test_stage_keeps_head_and_late_gold_only(self) -> None:
+        candidates = [
+            {"rank": index, "node_id": f"n{index}", "final_score": 1.0, "markdown_relative_path": "a.md"}
+            for index in range(1, 13)
+        ]
+        candidates[11]["node_id"] = "gold"
+        slimmed = slim_stages([{"stage": "精排", "candidates": candidates}], {"gold": [2]})
+
+        kept = [item["node_id"] for item in slimmed[0]["candidates"]]
+        self.assertEqual(kept, [f"n{index}" for index in range(1, 9)] + ["gold"])
+        self.assertEqual(slimmed[0]["candidates"][-1]["rank"], 12)
+        self.assertEqual(slimmed[0]["candidates"][-1]["gold"], [2])
 
 
 if __name__ == "__main__":

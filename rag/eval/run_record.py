@@ -11,6 +11,29 @@ from typing import Any
 from rag.eval.metrics import EvalPrediction, explain_prediction
 
 
+# 每个阶段落盘的候选上限。排在这之后的正确证据仍会单独保留。
+STAGE_KEEP = 8
+_STAGE_FIELDS = (
+    "hit_count",
+    "candidate_count",
+    "dropped_retired",
+    "enabled",
+    "need_dependency_recall",
+    "intent_type",
+    "confidence",
+    "reason",
+    "seed_count",
+    "added_count",
+    "missing_count",
+    "truncated_count",
+    "llm_scored_count",
+    "regular_top_n",
+    "forced_dependency_count",
+    "context_limit",
+    "top_k",
+)
+
+
 def default_run_path(root: Path, mode: str, now: datetime | None = None) -> Path:
     """返回 eval/runs/<本地时间戳>-<模式>.json。同一秒重跑时追加序号。"""
     stamp = (now or datetime.now()).strftime("%Y%m%d-%H%M%S")
@@ -39,13 +62,12 @@ def build_run_document(
     corpus_snapshot: dict[str, Any] | None,
     index: dict[str, Any],
 ) -> dict[str, Any]:
-    """汇总指标、题目版本和每题的阶段快照。正文按 node_id 只保留一份。"""
+    """汇总指标、题目版本和每题的精简阶段快照。不写正文。"""
     by_id = {item.question_id: (item, trace) for item, trace in zip(predictions, traces)}
     details: list[dict[str, Any]] = []
     for question in questions:
         prediction, trace = by_id.get(str(question.get("id")), (None, []))
-        stages, nodes = split_node_text(trace)
-        attach_gold(stages, nodes, question)
+        gold = _gold_map(question)
         details.append(
             {
                 "id": str(question.get("id") or ""),
@@ -54,12 +76,9 @@ def build_run_document(
                 "span": str(question.get("span") or ""),
                 "answerable": bool(question.get("answerable")),
                 "smoke": bool(question.get("smoke")),
-                "schema_version": str(question.get("schema_version") or ""),
-                "scored_candidate_ids": list(prediction.candidate_ids) if prediction is not None else [],
                 "context_ids": list(prediction.context_ids) if prediction is not None else [],
-                "judgment": explain_prediction(question, prediction),
-                "stages": stages,
-                "nodes": nodes,
+                "judgment": _slim_judgment(explain_prediction(question, prediction)),
+                "stages": slim_stages(trace, gold),
             }
         )
     versions = sorted({str(question.get("schema_version") or "") for question in questions})
@@ -162,25 +181,40 @@ def retrieval_settings(retriever: Any) -> dict[str, Any]:
     return settings
 
 
-def split_node_text(stages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    """阶段里只留顺序和分数，正文收到 nodes，同一 node_id 只记一次。"""
-    nodes: dict[str, dict[str, Any]] = {}
-    compacted: list[dict[str, Any]] = []
+def slim_stages(stages: list[dict[str, Any]], gold: dict[str, list[int]]) -> list[dict[str, Any]]:
+    """每个阶段只留摘要、前若干条和落在后面的正确证据。"""
+    slimmed: list[dict[str, Any]] = []
     for stage in stages:
-        copied = dict(stage)
-        for key in ("candidates", "seeds", "added"):
-            if key not in copied:
-                continue
-            copied[key] = [_without_text(item, nodes) for item in copied[key] or []]
-        queries = copied.get("queries")
+        item: dict[str, Any] = {"stage": stage.get("stage")}
+        for key in _STAGE_FIELDS:
+            if key in stage:
+                item[key] = stage[key]
+        if "rewritten_queries" in stage:
+            item["rewritten_queries"] = list(stage.get("rewritten_queries") or [])
+        if "dependency_by_source" in stage:
+            item["dependency_by_source"] = {
+                str(node_id): list(targets)
+                for node_id, targets in (stage.get("dependency_by_source") or {}).items()
+            }
+        queries = stage.get("queries")
         if isinstance(queries, list):
-            copied["queries"] = [_copy_query_batch(batch) for batch in queries]
-        compacted.append(copied)
-    return compacted, nodes
+            item["queries"] = [
+                {
+                    "query": str(batch.get("query") or ""),
+                    "hit_count": batch.get("hit_count"),
+                    "hits": _select_rows(batch.get("hits") or [], gold),
+                }
+                for batch in queries
+                if isinstance(batch, dict)
+            ]
+        for key in ("hits", "candidates", "seeds", "added"):
+            if key in stage:
+                item[key] = _select_rows(stage.get(key) or [], gold)
+        slimmed.append(item)
+    return slimmed
 
 
-def attach_gold(stages: list[dict[str, Any]], nodes: dict[str, dict[str, Any]], question: dict[str, Any]) -> None:
-    """给快照标上命中了第几组证据。只改即将落盘的副本。"""
+def _gold_map(question: dict[str, Any]) -> dict[str, list[int]]:
     gold: dict[str, list[int]] = {}
     for index, group in enumerate(question.get("evidence_groups") or [], start=1):
         if not isinstance(group, dict):
@@ -192,42 +226,114 @@ def attach_gold(stages: list[dict[str, Any]], nodes: dict[str, dict[str, Any]], 
         for node_id in question.get("relevant_node_ids") or []:
             if str(node_id):
                 gold.setdefault(str(node_id), []).append(1)
+    return gold
 
-    def mark(item: dict[str, Any]) -> None:
-        node_id = str(item.get("node_id") or "")
-        if not node_id:
-            return
-        groups = gold.get(node_id, [])
-        item["gold_groups"] = groups
-        node = nodes.get(node_id)
-        if node is not None and groups:
-            node["gold_groups"] = groups
 
-    for stage in stages:
-        for key in ("hits", "candidates", "seeds", "added"):
-            for item in stage.get(key) or []:
-                if not isinstance(item, dict):
-                    continue
-                mark(item)
-                for hit in item.get("hits") or []:
-                    if isinstance(hit, dict):
-                        mark(hit)
-        for batch in stage.get("queries") or []:
-            if not isinstance(batch, dict):
-                continue
-            for item in batch.get("hits") or []:
-                if isinstance(item, dict):
-                    mark(item)
+def _slim_judgment(detail: dict[str, Any]) -> dict[str, Any]:
+    """去掉证据原文，只留名次和来源。"""
+    slim: dict[str, Any] = {
+        "coverage_rank": detail.get("coverage_rank"),
+        "hit_at_1": detail.get("hit_at_1"),
+        "hit_at_5": detail.get("hit_at_5"),
+        "hit_at_10": detail.get("hit_at_10"),
+        "reciprocal_rank": _round(detail.get("reciprocal_rank")),
+        "context_complete": detail.get("context_complete"),
+        "doc_hit_at_5": detail.get("doc_hit_at_5"),
+        "retired_leak": bool(detail.get("retired_leak")),
+        "groups": [
+            {
+                "index": group.get("index"),
+                "rank": group.get("rank"),
+                "path": group.get("markdown_relative_path") or "",
+                "node_ids": list(group.get("node_ids") or []),
+            }
+            for group in detail.get("groups") or []
+            if isinstance(group, dict)
+        ],
+    }
+    if detail.get("distractor_at_top") is not None:
+        slim["distractor_at_top"] = detail["distractor_at_top"]
+    if "refused" in detail:
+        slim["refused"] = detail["refused"]
+    if detail.get("answer_points"):
+        slim["answer_points"] = detail["answer_points"]
+    if detail.get("missing_prediction"):
+        slim["missing_prediction"] = True
+    return slim
+
+
+def _select_rows(rows: list[Any], gold: dict[str, list[int]]) -> list[dict[str, Any]]:
+    selected: list[dict[str, Any]] = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        rank = int(row.get("rank") or index + 1)
+        node_id = str(row.get("node_id") or "")
+        if rank > STAGE_KEEP and node_id not in gold:
+            continue
+        selected.append(_slim_row(row, rank, gold.get(node_id) or []))
+    return selected
+
+
+def _slim_row(row: dict[str, Any], rank: int, groups: list[int]) -> dict[str, Any]:
+    slim: dict[str, Any] = {"rank": rank, "node_id": str(row.get("node_id") or "")}
+    path = str(row.get("markdown_relative_path") or row.get("file_name") or "")
+    heading = str(row.get("heading_path") or "")
+    if path:
+        slim["path"] = path
+    if heading:
+        slim["heading"] = heading
+    score = row.get("final_score", row.get("raw_score"))
+    if score is not None:
+        slim["score"] = _round(score)
+    if row.get("llm_score") is not None:
+        slim["llm_score"] = _round(row.get("llm_score"))
+    route = str(row.get("route") or "")
+    if route:
+        slim["route"] = route
+    routes = _route_summary(row.get("hits") or [])
+    if routes:
+        slim["routes"] = routes
+    if groups:
+        slim["gold"] = groups
+    if row.get("is_neighbor"):
+        slim["neighbor"] = True
+    if row.get("is_dependency_evidence"):
+        slim["dependency"] = True
+    if row.get("is_rewritten"):
+        slim["rewritten"] = True
+    return slim
+
+
+def _route_summary(hits: list[Any]) -> str:
+    parts: list[str] = []
+    for hit in hits:
+        if not isinstance(hit, dict):
+            continue
+        route = str(hit.get("route") or "")
+        if not route:
+            continue
+        mark = "~" if hit.get("is_rewritten") else ""
+        parts.append(f"{route}{mark}:{hit.get('rank')}")
+    return ",".join(parts)
+
+
+def _round(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        return round(float(value), 4)
+    except (TypeError, ValueError):
+        return None
 
 
 def coverage_rank_histogram(details: list[dict[str, Any]]) -> dict[str, int]:
     """统计可回答题的全证据收齐名次。未收齐记为「未命中」。"""
     counts: dict[str, int] = {}
     for item in details:
-        judgment = item.get("judgment") or {}
-        if not judgment.get("answerable"):
+        if not item.get("answerable"):
             continue
-        rank = judgment.get("coverage_rank")
+        rank = (item.get("judgment") or {}).get("coverage_rank")
         key = "未命中" if rank is None else str(rank)
         counts[key] = counts.get(key, 0) + 1
     return counts
@@ -237,27 +343,3 @@ def file_sha256(path: Path | None) -> str | None:
     if path is None or not path.exists() or not path.is_file():
         return None
     return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def _without_text(item: dict[str, Any], nodes: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    copied = dict(item)
-    text = str(copied.pop("text", "") or "")
-    node_id = str(copied.get("node_id") or "")
-    if node_id and node_id not in nodes:
-        nodes[node_id] = {
-            "markdown_relative_path": copied.get("markdown_relative_path") or "",
-            "heading_path": copied.get("heading_path") or "",
-            "archive_path": copied.get("archive_path") or "",
-            "file_name": copied.get("file_name") or "",
-            "text": text,
-            "gold_groups": [],
-        }
-    elif node_id and text and len(text) > len(str(nodes[node_id].get("text") or "")):
-        nodes[node_id]["text"] = text
-    return copied
-
-
-def _copy_query_batch(batch: dict[str, Any]) -> dict[str, Any]:
-    copied = dict(batch)
-    copied["hits"] = [dict(item) for item in batch.get("hits") or [] if isinstance(item, dict)]
-    return copied

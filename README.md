@@ -98,6 +98,17 @@
 
 完整设计见：[docs/隐式业务依赖漏召回解决方案.md](D:/ai/project/rag/docs/隐式业务依赖漏召回解决方案.md)
 
+### 2.5 知识库 MCP 服务
+
+- 用 MCP Python SDK 2 的 `MCPServer` 暴露 `search_knowledge_base`、`read_chunk`、`get_dependencies`、`read_neighbors` 和 `grep_docs`。
+- 工具说明、参数边界和返回的 JSON 与 [rag/agent/tools.py](D:/ai/project/rag/rag/agent/tools.py) 中的 `TOOLS` 一致。
+- 默认通过 stdio 提供服务。这个入口只暴露检索工具，不包含多轮会话和答案生成。
+
+核心文件：
+
+- [rag/agent/mcp_server.py](D:/ai/project/rag/rag/agent/mcp_server.py)
+- [rag/agent/tools.py](D:/ai/project/rag/rag/agent/tools.py)
+
 ## 3. 项目结构
 
 ```text
@@ -129,6 +140,10 @@ rag/
 │   │   ├── ranking.py
 │   │   ├── retriever.py
 │   │   └── tokenization.py
+│   ├── agent/
+│   │   ├── mcp_server.py
+│   │   ├── session.py
+│   │   └── tools.py
 │   ├── shared/
 │   │   ├── checkpoints.py
 │   │   └── logging_utils.py
@@ -149,6 +164,7 @@ rag/
 - `rag/preprocess/` 独立承载原始文档清洗链路
 - `rag/indexing/` 专注离线建库
 - `rag/retrieval/` 专注在线查询与答案生成
+- `rag/agent/` 放检索工具、多轮会话和 MCP 服务
 - `rag/shared/` 统一放日志与检查点等通用能力
 
 ## 4. 运行环境
@@ -265,6 +281,16 @@ rag/
 ```
 
 这个入口调用 `search_knowledge_base`、`grep_docs`、`read_neighbors`、`get_dependencies` 和 `read_chunk`。前四个工具只返回摘要和短片段，全文通过 `read_chunk` 按需读取。`search_knowledge_base` 默认返回 12 条，单次最多 15 条。路径、文件名或标题标明已废弃、已过时的文档，以及标题被删除线划掉的章节，不会返回，也不能当作回答依据。`--chat` 进入多轮会话：当前输入先由模型判断是闲聊、追问还是独立提问，模型失败时才退回固定词汇。闲聊不检索。只有追问会把最近最多 8 轮用户提问交给模型，改写成可以独立检索的问题；改写失败时仍用产品名和接口名做规则补全。独立提问保持原句。回答阶段只带最近 3 轮问答。会话里保存完整回答，放进上下文时才把每条截断到 400 字，并且不包含上一轮的工具调用记录。本轮工具请求和工具结果只追加在当前问题后面。历史回答不能代替本轮检索证据。系统提示词只规定角色、目标和检索边界，工具参数以工具定义为准；检索量和是否继续由模型判断，证据够了就停止。需要已设置 `DASHSCOPE_API_KEY`。模型默认使用 `RAG_ANSWER_MODEL`，也可以用环境变量 `MODEL` 覆盖。
+
+### 6.6 启动知识库 MCP 服务
+
+在项目根目录执行：
+
+```bash
+.venv/Scripts/python.exe -m rag.agent.mcp_server
+```
+
+进程通过 stdio 暴露第 2.5 节的五个检索工具。MCP Python SDK 2 已将 `FastMCP` 改名为 `MCPServer`，服务按这个现行类实现。协议消息占用 stdout，业务日志在服务启动后写到 stderr。索引目录、文档目录和 Embedding 配置与在线查询相同，`search_knowledge_base` 会调用嵌入接口。接入方的模型负责决定调用顺序；本入口不生成最终答案。
 
 ## 7. 日志与进度
 

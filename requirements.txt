@@ -8,3 +8,4 @@ beautifulsoup4
 lxml
 markdownify
 jieba
+mcp>=2
